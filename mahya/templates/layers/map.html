@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mahya Map</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: system-ui, sans-serif; background: #f4f6f8; }
+        #map { height: 100vh; width: 100%; }
+        .panel {
+            position: absolute;
+            top: 12px;
+            left: 12px;
+            z-index: 1000;
+            background: #fff;
+            padding: 14px;
+            border-radius: 8px;
+            box-shadow: 0 2px 10px rgba(0,0,0,.15);
+            width: 280px;
+        }
+        .panel h2 { font-size: 16px; margin-bottom: 10px; }
+        .panel input[type="file"] { width: 100%; margin-bottom: 8px; font-size: 12px; }
+        .panel button {
+            width: 100%;
+            padding: 8px;
+            border: none;
+            border-radius: 6px;
+            background: #2563eb;
+            color: #fff;
+            cursor: pointer;
+            margin-bottom: 6px;
+        }
+        .panel button:hover { background: #1d4ed8; }
+        .panel button.secondary { background: #64748b; }
+        .panel button.danger { background: #dc2626; }
+        .panel button.danger:hover { background: #b91c1c; }
+        .stats { font-size: 12px; color: #475569; line-height: 1.6; margin-top: 8px; }
+        .status { font-size: 11px; color: #64748b; margin-top: 4px; }
+        .message { font-size: 12px; margin-top: 6px; min-height: 18px; }
+        .message.ok { color: #15803d; }
+        .message.error { color: #b91c1c; }
+        .layer-toggles { font-size: 12px; margin-top: 8px; }
+        .layer-toggles label {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            margin-bottom: 6px;
+            cursor: pointer;
+        }
+        .layer-toggles span {
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            border-radius: 2px;
+        }
+    </style>
+</head>
+<body>
+    <div class="panel">
+        <h2>Layer Map</h2>
+        <input type="file" id="fileInput" accept=".json,.geojson,application/json">
+        <button id="uploadBtn">Upload and Save to Database</button>
+        <button id="refreshBtn" class="secondary">Load from Database</button>
+        <button id="clearBtn" class="danger">Clear All Data</button>
+        <div class="stats" id="stats">Loading...</div>
+        <div class="status" id="status">Checking database...</div>
+        <div class="message" id="message"></div>
+        <div class="layer-toggles">
+            <label><input type="checkbox" id="togglePoint" checked><span style="background:#ef4444"></span> Point</label>
+            <label><input type="checkbox" id="toggleLine" checked><span style="background:#3b82f6"></span> Line</label>
+            <label><input type="checkbox" id="togglePolygon" checked><span style="background:#22c55e"></span> Polygon</label>
+        </div>
+    </div>
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        const map = L.map('map').setView([32.0, 53.0], 5);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19,
+            attribution: '&copy; OpenStreetMap'
+        }).addTo(map);
+
+        function bindPopup(feature, layer) {
+            const props = feature.properties || {};
+            const lines = Object.entries(props)
+                .filter(([k]) => k !== 'layer_type' && k !== 'db_id')
+                .map(([k, v]) => `<b>${k}</b>: ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+            if (lines.length) layer.bindPopup(lines.join('<br>'));
+        }
+
+        const pointLayer = L.geoJSON(null, {
+            pointToLayer: (feature, latlng) => L.circleMarker(latlng, {
+                radius: 7,
+                color: '#ef4444',
+                fillColor: '#ef4444',
+                fillOpacity: 0.9,
+                weight: 2
+            }),
+            onEachFeature: bindPopup
+        }).addTo(map);
+
+        const lineLayer = L.geoJSON(null, {
+            style: { color: '#3b82f6', weight: 3 },
+            onEachFeature: bindPopup
+        }).addTo(map);
+
+        const polygonLayer = L.geoJSON(null, {
+            style: { color: '#22c55e', fillColor: '#22c55e', fillOpacity: 0.3, weight: 2 },
+            onEachFeature: bindPopup
+        }).addTo(map);
+
+        const layerMap = {
+            point: pointLayer,
+            line: lineLayer,
+            polygon: polygonLayer
+        };
+
+        const toggleMap = {
+            point: document.getElementById('togglePoint'),
+            line: document.getElementById('toggleLine'),
+            polygon: document.getElementById('togglePolygon')
+        };
+
+        function setLayerVisible(type, visible) {
+            const layer = layerMap[type];
+            if (visible) {
+                map.addLayer(layer);
+            } else {
+                map.removeLayer(layer);
+            }
+        }
+
+        Object.keys(toggleMap).forEach(type => {
+            toggleMap[type].addEventListener('change', async e => {
+                setLayerVisible(type, e.target.checked);
+                if (e.target.checked) {
+                    await loadLayerType(type);
+                } else {
+                    layerMap[type].clearLayers();
+                }
+                fitVisibleBounds();
+            });
+        });
+
+        const messageEl = document.getElementById('message');
+        const statsEl = document.getElementById('stats');
+        const statusEl = document.getElementById('status');
+
+        function showMessage(text, ok) {
+            messageEl.textContent = text;
+            messageEl.className = 'message ' + (ok ? 'ok' : 'error');
+        }
+
+        async function loadStats() {
+            const res = await fetch('/api/stats/');
+            const data = await res.json();
+            statsEl.textContent =
+                `Points: ${data.points} | Lines: ${data.lines} | Polygons: ${data.polygons} | Total: ${data.total}`;
+            return data;
+        }
+
+        async function checkHealth() {
+            const res = await fetch('/api/health/');
+            const data = await res.json();
+            if (data.ok) {
+                statusEl.textContent = 'Database: connected';
+            } else {
+                statusEl.textContent = 'Database: disconnected';
+                showMessage(data.error || 'Database is not available', false);
+            }
+            return data.ok;
+        }
+
+        async function loadLayerType(type) {
+            const res = await fetch('/api/layers/?type=' + type);
+            const data = await res.json();
+            if (data.ok === false) {
+                showMessage(data.error, false);
+                return;
+            }
+            layerMap[type].clearLayers();
+            layerMap[type].addData(data);
+        }
+
+        function fitVisibleBounds() {
+            const visibleLayers = Object.keys(layerMap)
+                .filter(type => toggleMap[type].checked)
+                .map(type => layerMap[type]);
+
+            if (!visibleLayers.length) return;
+
+            const group = L.featureGroup(visibleLayers);
+            if (group.getLayers().length && group.getBounds().isValid()) {
+                map.fitBounds(group.getBounds(), { padding: [40, 40] });
+            }
+        }
+
+        async function loadLayers() {
+            for (const type of Object.keys(layerMap)) {
+                layerMap[type].clearLayers();
+                if (toggleMap[type].checked) {
+                    await loadLayerType(type);
+                }
+            }
+            await loadStats();
+            fitVisibleBounds();
+            showMessage('Data loaded from database', true);
+        }
+
+        document.getElementById('uploadBtn').addEventListener('click', async () => {
+            const file = document.getElementById('fileInput').files[0];
+            if (!file) {
+                showMessage('Select a JSON file first', false);
+                return;
+            }
+            const formData = new FormData();
+            formData.append('file', file);
+            const res = await fetch('/api/import/', { method: 'POST', body: formData });
+            const data = await res.json();
+            if (data.ok) {
+                showMessage(data.message, true);
+                await loadLayers();
+            } else {
+                showMessage(data.error || 'Upload failed', false);
+            }
+        });
+
+        document.getElementById('refreshBtn').addEventListener('click', loadLayers);
+
+        document.getElementById('clearBtn').addEventListener('click', async () => {
+            if (!confirm('Delete all data from database?')) return;
+            const res = await fetch('/api/clear/', { method: 'POST' });
+            const data = await res.json();
+            if (data.ok) {
+                showMessage(data.message, true);
+                await loadLayers();
+            } else {
+                showMessage(data.error || 'Clear failed', false);
+            }
+        });
+
+        async function init() {
+            await checkHealth();
+            await loadLayers();
+        }
+
+        init();
+    </script>
+</body>
+</html>
